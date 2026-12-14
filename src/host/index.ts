@@ -31,6 +31,8 @@ interface PluginConfig {
   port?: number;
   /** 上游站点，默认 https://chat.deepseek.com。 */
   target?: string;
+  /** 静态资源站点，默认 https://fe-static.deepseek.com。 */
+  staticTarget?: string;
 }
 
 interface WebServerRoute {
@@ -52,7 +54,9 @@ interface CordisContext {
 }
 
 const DEFAULT_TARGET = 'https://chat.deepseek.com';
+const DEFAULT_STATIC_TARGET = 'https://fe-static.deepseek.com';
 const DEFAULT_PORT = 3377;
+const CDN_PREFIX = '/__dshdc_cdn';
 
 type UpstreamAgent = http.Agent | https.Agent;
 
@@ -119,28 +123,83 @@ const STRIP_RESPONSE_HEADERS = new Set([
  */
 const FRAME_ANCESTORS = "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:* dsh-app: dsh:";
 
+/** 项目站点在 HTML / CSS / JS 里的绝对地址改写到本地同源代理。 */
+function rewriteStaticOrigin(text: string, proxyOrigin: string, staticTarget: URL): string {
+  const base = proxyOrigin + CDN_PREFIX;
+  const host = staticTarget.host.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const boundary = String.raw`(?=[/:?#"'\\\s>)]|$)`;
+  return text
+    .replace(new RegExp(`https?://${host}${boundary}`, 'g'), base)
+    .replace(new RegExp(`//${host}${boundary}`, 'g'), base);
+}
+
 /**
- * 去掉 shell HTML 里首屏 <script> 的 `crossorigin` 与 SRI `integrity`。
- * 这些脚本来自 CDN（fe-static.deepseek.com），而 CDN 只放行 deepseek.com 系的
- * Origin：页面搬到 127.0.0.1 后 CORS 校验必败、脚本报 onerror，SPA 显示
- * 「页面资源加载异常」。属性去掉后按普通跨源 classic script 加载，字节不变。
- * 后续 webpack chunk 用绝对 publicPath + 普通 script 标签加载，无需处理。
+ * 只接受同源路径形式。`new URL('//evil/x', target)` 会把 host 换成 evil，
+ * 绝对形式的请求行也会越过 target；这些都不是本代理要转发的地址。
  */
+function resolveUpstreamUrl(rawUrl: string | undefined, target: URL, staticTarget: URL): { url: URL; isCdn: boolean } | null {
+  if (rawUrl === undefined || rawUrl === '' || rawUrl[0] !== '/' || rawUrl.startsWith('//')) return null;
+  try {
+    if (rawUrl === CDN_PREFIX || rawUrl.startsWith(CDN_PREFIX + '/') || rawUrl.startsWith(CDN_PREFIX + '?')) {
+      const rest = rawUrl.slice(CDN_PREFIX.length) || '/';
+      const url = new URL(rest, staticTarget);
+      return url.origin === staticTarget.origin ? { url, isCdn: true } : null;
+    }
+    const url = new URL(rawUrl, target);
+    return url.origin === target.origin ? { url, isCdn: false } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 朗读引擎把 WebSocket 地址硬编码成 `wss://` + 页面 host；经代理打开页面时用的
- * 是 http，wss 会对着明文端口做 TLS 握手。垫片只改写同源的 wss，其它地址原样
- * 放行；它必须先于应用脚本执行，所以插在 head 最前面。
+ * DSH 的浏览器会话 cookie 名为 `dsh-auth-<digest>`。浏览器的 cookie 不按端口
+ * 隔离，它会随着对代理端口的请求一起发来；Cookie 头原样转发会把 DSH 登录
+ * 凭据送给上游。代理只保留 DeepSeek 自己的 cookie。
+ */
+function withoutDshAuthCookies(value: string): string {
+  return value.split(';').map(part => part.trim()).filter(part => part !== '' && !part.startsWith('dsh-auth-')).join('; ');
+}
+
+/** 响应体是文本、且脚本正在通过本地代理重写这些文本。 */
+function isRewritableText(contentType: string): boolean {
+  const type = contentType.split(';', 1)[0].trim().toLowerCase();
+  return type === 'text/css'
+    || type === 'text/javascript'
+    || type === 'application/javascript'
+    || type === 'application/x-javascript'
+    || type === 'application/json'
+    || type === 'application/manifest+json'
+    || type === 'image/svg+xml'
+    || type === 'text/plain';
+}
+
+/**
+ * 去掉 shell HTML 里的 `crossorigin` 与 SRI `integrity`。CDN 只放行
+ * deepseek.com 系的 Origin；页面搬到 loopback 后 SRI/CORS 校验必败，SPA
+ * 显示「页面资源加载异常」。去掉属性后按普通 classic script 加载。
+ *
+ * 朗读引擎把 WebSocket 地址硬编码成 `wss://` + 页面 host；经代理打开页面时
+ * 是 http，wss 会对着明文端口做 TLS 握手。垫片只改写同源的 wss，其它地址
+ * 原样放行。这些脚本必须先于应用脚本执行，所以插在 head 最前面。
  */
 const WS_SCHEME_SHIM = `<script>(function(){if(location.protocol!=="http:")return;var Native=window.WebSocket;if(typeof Native!=="function")return;var secure="wss://"+location.host;var plain="ws://"+location.host;function Patched(url,protocols){if(typeof url==="string"&&url.indexOf(secure)===0)url=plain+url.slice(secure.length);return protocols===undefined?new Native(url):new Native(url,protocols)}Patched.prototype=Native.prototype;var names=["CONNECTING","OPEN","CLOSING","CLOSED"];for(var i=0;i<names.length;i++)Patched[names[i]]=Native[names[i]];window.WebSocket=Patched})();</script>`;
 
-function rewriteShellHtml(html: string): string {
-  const rewritten = html
+/**
+ * iframe 的键盘事件不会冒泡到 DSH 宿主。桥接 Cmd/Ctrl+Alt+J（焦点在 CHAT
+ * 输入框里时也能切换）与 Escape（仅当页面自身没有处理这个按键时退出）。
+ */
+const IFRAME_KEY_BRIDGE = `<script>(function(){try{if(window.parent===window)return;function post(type){window.parent.postMessage({source:"dsh-deepseek-chat",type:type},"*")}window.addEventListener("keydown",function(event){if(event.isComposing||event.keyCode===229)return;if(event.altKey&&(event.metaKey||event.ctrlKey)&&(event.code==="KeyJ"||String(event.key).toLowerCase()==="j")){event.preventDefault();post("toggle")}},true);window.addEventListener("keydown",function(event){if(event.defaultPrevented||event.isComposing||event.keyCode===229)return;if(event.key==="Escape")post("escape")},false)}catch(error){}})();</script>`;
+
+function rewriteShellHtml(html: string, proxyOrigin: string, staticTarget: URL): string {
+  const rewritten = rewriteStaticOrigin(html, proxyOrigin, staticTarget)
     .replace(/\s+crossorigin(="[^"]*")?/g, '')
     .replace(/\s+integrity="[^"]*"/g, '');
   const head = /<head[^>]*>/i.exec(rewritten);
-  if (head === null) return WS_SCHEME_SHIM + rewritten;
+  const shims = WS_SCHEME_SHIM + IFRAME_KEY_BRIDGE;
+  if (head === null) return shims + rewritten;
   const at = head.index + head[0].length;
-  return rewritten.slice(0, at) + WS_SCHEME_SHIM + rewritten.slice(at);
+  return rewritten.slice(0, at) + shims + rewritten.slice(at);
 }
 
 /**
@@ -250,8 +309,14 @@ function createActivityHub(): ActivityHub {
 }
 
 /** 核心代理处理器：req/res 来自本地 server，经连接池转发到 target。 */
-function proxyRequest(target: URL, agent: UpstreamAgent, proxyOrigin: string, activity: ActivityHub, req: IncomingMessage, res: ServerResponse): void {
-  const upstreamUrl = new URL(req.url ?? '/', target);
+function proxyRequest(target: URL, staticTarget: URL, agent: UpstreamAgent, proxyOrigin: string, activity: ActivityHub, req: IncomingMessage, res: ServerResponse): void {
+  const requested = resolveUpstreamUrl(req.url, target, staticTarget);
+  if (requested === null) {
+    res.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ error: 'invalid request target' }));
+    return;
+  }
+  const upstreamUrl = requested.url;
   const headers: Record<string, string | string[]> = {};
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -260,7 +325,13 @@ function proxyRequest(target: URL, agent: UpstreamAgent, proxyOrigin: string, ac
     if (lower.startsWith('sec-fetch-')) continue; // 让上游看到普通导航语义
     if (lower === 'x-forwarded-for' || lower === 'x-forwarded-host' || lower === 'x-forwarded-proto' || lower === 'forwarded') continue;
     if (lower === 'host') continue;
-    if (lower === 'origin') { headers['origin'] = target.origin; continue; }
+    if (lower === 'origin') { headers['origin'] = upstreamUrl.origin; continue; }
+    if (lower === 'cookie') {
+      if (requested.isCdn) continue; // 静态资源不需要 cookie，也不把 DSH 的会话 cookie 送出去
+      const kept = withoutDshAuthCookies(String(value));
+      if (kept !== '') headers[key] = kept;
+      continue;
+    }
     if (lower === 'referer') {
       headers['referer'] = String(value).startsWith(proxyOrigin)
         ? target.origin + String(value).slice(proxyOrigin.length)
@@ -269,9 +340,9 @@ function proxyRequest(target: URL, agent: UpstreamAgent, proxyOrigin: string, ac
     }
     headers[key] = value as string | string[];
   }
-  headers['host'] = target.host;
+  headers['host'] = upstreamUrl.host;
   const wantsHtml = String(req.headers['accept'] ?? '').includes('text/html');
-  if (wantsHtml) headers['accept-encoding'] = 'identity'; // HTML 可能要改写，勿压缩
+  if (wantsHtml || requested.isCdn) headers['accept-encoding'] = 'identity'; // HTML / 静态文本要改写，勿压缩
 
   const upstream = upstreamRequest(upstreamUrl, { method: req.method, headers, timeout: 0 }, agent, (up) => {
     const contentType = String(up.headers['content-type'] ?? '');
@@ -313,14 +384,20 @@ function proxyRequest(target: URL, agent: UpstreamAgent, proxyOrigin: string, ac
     }
     outHeaders['content-security-policy'] = FRAME_ANCESTORS;
     const contentEncoding = String(up.headers['content-encoding'] ?? 'identity');
-    if (contentType.startsWith('text/html') && (contentEncoding === 'identity' || contentEncoding === '')) {
-      // shell HTML：缓冲改写（去掉 crossorigin/integrity），重算 content-length
+    const isHtml = contentType.startsWith('text/html');
+    const rewriteBody = isHtml || (requested.isCdn && isRewritableText(contentType));
+    if (rewriteBody && (contentEncoding === 'identity' || contentEncoding === '') && up.statusCode === 200 && req.method !== 'HEAD') {
+      // shell HTML 与 CDN 文本：缓冲改写（去掉 crossorigin/integrity、同源化静态资源），重算 content-length
       delete outHeaders['content-length'];
+      delete outHeaders['etag'];
       const chunks: Buffer[] = [];
       up.on('data', (chunk: Buffer) => chunks.push(chunk));
       up.on('end', () => {
-        const html = rewriteShellHtml(Buffer.concat(chunks).toString('utf8'));
-        const body = Buffer.from(html, 'utf8');
+        const source = Buffer.concat(chunks).toString('utf8');
+        const rewritten = isHtml
+          ? rewriteShellHtml(source, proxyOrigin, staticTarget)
+          : rewriteStaticOrigin(source, proxyOrigin, staticTarget);
+        const body = Buffer.from(rewritten, 'utf8');
         outHeaders['content-length'] = String(body.byteLength);
         res.writeHead(up.statusCode ?? 502, outHeaders);
         res.end(body);
@@ -360,8 +437,13 @@ function rawHead(status: number, message: string, rawHeaders: string[]): string 
  * 代理打开时这个 host 就是代理本身。http 服务不处理 upgrade 会直接握手失败。
  * 升级连接不能进连接池，握手成功后两个方向原样透传。
  */
-function forwardUpgrade(target: URL, proxyOrigin: string, req: IncomingMessage, socket: Duplex, head: Buffer): void {
-  const upstreamUrl = new URL(req.url ?? '/', target);
+function forwardUpgrade(target: URL, staticTarget: URL, proxyOrigin: string, req: IncomingMessage, socket: Duplex, head: Buffer): void {
+  const requested = resolveUpstreamUrl(req.url, target, staticTarget);
+  if (requested === null) {
+    socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+  const upstreamUrl = requested.url;
   const headers: Record<string, string | string[]> = {};
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -369,7 +451,13 @@ function forwardUpgrade(target: URL, proxyOrigin: string, req: IncomingMessage, 
     if (lower === 'host') continue;
     if (lower.startsWith('sec-fetch-')) continue;
     if (lower === 'x-forwarded-for' || lower === 'x-forwarded-host' || lower === 'x-forwarded-proto' || lower === 'forwarded') continue;
-    if (lower === 'origin') { headers['origin'] = target.origin; continue; }
+    if (lower === 'origin') { headers['origin'] = upstreamUrl.origin; continue; }
+    if (lower === 'cookie') {
+      if (requested.isCdn) continue;
+      const kept = withoutDshAuthCookies(String(value));
+      if (kept !== '') headers[key] = kept;
+      continue;
+    }
     if (lower === 'referer') {
       headers['referer'] = String(value).startsWith(proxyOrigin)
         ? target.origin + String(value).slice(proxyOrigin.length)
@@ -378,7 +466,7 @@ function forwardUpgrade(target: URL, proxyOrigin: string, req: IncomingMessage, 
     }
     headers[key] = value as string | string[];
   }
-  headers['host'] = target.host;
+  headers['host'] = upstreamUrl.host;
   headers['connection'] = 'Upgrade';
   headers['upgrade'] = 'websocket';
 
@@ -421,8 +509,10 @@ function forwardUpgrade(target: URL, proxyOrigin: string, req: IncomingMessage, 
 
 async function startProxy(config: PluginConfig, log: (msg: string) => void): Promise<{ server: http.Server; agent: UpstreamAgent; origin: string; activity: ActivityHub }> {
   const target = new URL(config.target ?? DEFAULT_TARGET);
-  if (target.protocol !== 'http:' && target.protocol !== 'https:') {
-    throw new Error(`DeepSeek 代理只支持 http/https 目标，收到 ${target.protocol}`);
+  const staticTarget = new URL(config.staticTarget ?? DEFAULT_STATIC_TARGET);
+  if ((target.protocol !== 'http:' && target.protocol !== 'https:')
+    || (staticTarget.protocol !== 'http:' && staticTarget.protocol !== 'https:')) {
+    throw new Error(`DeepSeek 代理只支持 http/https 目标，收到 ${target.protocol} / ${staticTarget.protocol}`);
   }
   const agent = createUpstreamAgent(target.protocol);
   const activity = createActivityHub();
@@ -455,7 +545,7 @@ async function startProxy(config: PluginConfig, log: (msg: string) => void): Pro
   server!.on('connection', (socket) => socket.setNoDelay(true));
   server!.on('request', (req, res) => {
     try {
-      proxyRequest(target, agent, origin, activity, req, res);
+      proxyRequest(target, staticTarget, agent, origin, activity, req, res);
     } catch (error) {
       if (!res.headersSent) res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }));
@@ -463,7 +553,7 @@ async function startProxy(config: PluginConfig, log: (msg: string) => void): Pro
   });
   server!.on('upgrade', (req, socket, head) => {
     try {
-      forwardUpgrade(target, origin, req, socket, head);
+      forwardUpgrade(target, staticTarget, origin, req, socket, head);
     } catch {
       socket.destroy();
     }

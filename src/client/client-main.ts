@@ -28,8 +28,14 @@ window.__ModuleLoader__.load({
       completionUnread: boolean;
     }
 
-    interface ActivitySource {
-      getSnapshot(): ReadonlyMap<string, ActivityRow>;
+    /** 老版本 uiSession.pendingInteractions 的表格值：直接是互动对象。 */
+    interface PendingInteractionRow {
+      kind?: string;
+      pendingInteraction?: { kind: string };
+    }
+
+    interface ActivitySource<Row = ActivityRow> {
+      getSnapshot(): ReadonlyMap<string, Row>;
       subscribe(fn: () => void): () => void;
     }
 
@@ -66,7 +72,7 @@ window.__ModuleLoader__.load({
       effect(fn: () => unknown, label?: string): unknown;
       uiSession?: {
         sessionStatus?: ActivitySource;
-        pendingInteractions?: ActivitySource;
+        pendingInteractions?: ActivitySource<PendingInteractionRow>;
       };
       shortcuts?: ShortcutService;
     }
@@ -121,6 +127,7 @@ window.__ModuleLoader__.load({
       // 不碰两侧控件；空闲只露 aria-pressed="true" 那一段，另一段收成零宽但不出
       // DOM、不退 Tab 顺序，悬停或 :focus-within 时两段一起展开。
       ".dshdc-switch{position:fixed;z-index:501;top:max(10px,env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:0;--dshdc-open-gap:2px;transition:gap 150ms ease;padding:3px;border:1px solid var(--dsw-alias-border-l2);border-radius:999px;background:var(--dsw-alias-bg-layer-1);box-shadow:0 1px 2px #00000012,0 6px 18px #00000012;user-select:none;-webkit-user-select:none;-webkit-app-region:no-drag;touch-action:none;cursor:grab}",
+      ".dshdc-switch{background:color-mix(in srgb,var(--dsw-alias-bg-layer-1) 78%,transparent);-webkit-backdrop-filter:blur(18px) saturate(1.5);backdrop-filter:blur(18px) saturate(1.5);box-shadow:0 1px 2px #0000001f,0 12px 32px #00000029,inset 0 1px 0 #ffffff14}",
       // 拖动中换成抓取光标；不引入任何位移动画。
       ".dshdc-switch[data-dragging]{cursor:grabbing}",
       ".dshdc-switch[data-dragging] .dshdc-seg,.dshdc-switch[data-dragging] .dshdc-dot{cursor:grabbing}",
@@ -133,7 +140,7 @@ window.__ModuleLoader__.load({
       // DeepSeek 生成中：胶囊外圈一道 1px 呼吸环；降低动效时保持静态环。
       ".dshdc-switch[data-streaming='true']::after{content:'';position:absolute;inset:-1px;border:1px solid var(--dsw-alias-state-business-primary);border-radius:999px;pointer-events:none;animation:dshdc-breathe 2s ease-in-out infinite}",
       "@keyframes dshdc-breathe{0%,100%{opacity:1}50%{opacity:.35}}",
-      ".dshdc-seg{display:inline-flex;align-items:center;height:26px;max-width:160px;padding:0 var(--dshdc-seg-pad,12px);border:0;border-radius:999px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;overflow:hidden;-webkit-app-region:no-drag;transition:max-width 150ms ease,opacity 150ms ease,padding 150ms ease}",
+      ".dshdc-seg{display:inline-flex;align-items:center;height:26px;max-width:160px;padding:0 var(--dshdc-seg-pad,12px);border:0;border-radius:999px;background:transparent;color:var(--dsw-alias-label-tertiary);font:inherit;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;cursor:pointer;overflow:hidden;-webkit-app-region:no-drag;transition:max-width 150ms ease,opacity 150ms ease,padding 150ms ease,background-color 150ms ease,color 150ms ease}",
       // 收起的段零宽、透明，但仍是按钮：读屏可读，展开后下一次 Tab 可达。
       ".dshdc-seg[aria-pressed='false']{max-width:0;padding:0;opacity:0}",
       ".dshdc-switch:hover .dshdc-seg[aria-pressed='false'],.dshdc-switch:focus-within .dshdc-seg[aria-pressed='false']{max-width:160px;padding:0 var(--dshdc-seg-pad,12px);opacity:1}",
@@ -148,9 +155,12 @@ window.__ModuleLoader__.load({
       "@keyframes dshdc-pulse{0%,100%{opacity:1}50%{opacity:.4}}",
       ".dshdc-seg:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}",
       ".dshdc-seg[aria-pressed='true'],.dshdc-seg[aria-pressed='true']:hover{background:var(--dsw-alias-button-contrast-fill);color:var(--dsw-alias-label-primary-foreground)}",
+      ".dshdc-seg[aria-pressed='true']{box-shadow:0 1px 4px #00000029}",
       ".dshdc-seg:focus-visible,.dshdc-btn:focus-visible,.dshdc-dot:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}",
       ".dshdc-overlay{position:fixed;z-index:500;inset:0;display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-1)}",
       ".dshdc-overlay[data-idle]{visibility:hidden;pointer-events:none}",
+      ".dshdc-overlay{opacity:1;transition:opacity 140ms ease}",
+      ".dshdc-overlay[data-idle]{opacity:0;transition:opacity 140ms ease,visibility 0s linear 140ms}",
       ".dshdc-btn{height:26px;padding:0 10px;border:1px solid var(--dsw-alias-border-l2);border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;cursor:pointer}",
       ".dshdc-btn:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}",
       ".dshdc-btn:disabled{cursor:not-allowed;opacity:.45}",
@@ -158,15 +168,20 @@ window.__ModuleLoader__.load({
       ".dshdc-frameWrap{position:absolute;inset:0;width:100%;height:100%}",
       ".dshdc-frame{display:block;width:100%;height:100%;border:0}",
       ".dshdc-state{position:absolute;inset:0;z-index:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;color:var(--dsw-alias-label-tertiary);background:var(--dsw-alias-bg-layer-1)}",
+      ".dshdc-state{background:radial-gradient(120% 100% at 50% 20%,color-mix(in srgb,var(--dsw-alias-state-business-primary) 11%,transparent),transparent 55%),var(--dsw-alias-bg-layer-1);gap:14px}",
       ".dshdc-state[hidden]{display:none}",
       ".dshdc-spinner{width:22px;height:22px;border:2px solid var(--dsw-alias-border-l2);border-top-color:var(--dsw-alias-state-business-primary);border-radius:50%;animation:dshdc-spin .8s linear infinite}",
+      ".dshdc-spinner{box-shadow:0 0 26px color-mix(in srgb,var(--dsw-alias-state-business-primary) 32%,transparent)}",
+      ".dshdc-brand{font-size:30px;font-weight:700;letter-spacing:-.035em;line-height:1;background:linear-gradient(120deg,var(--dsw-alias-label-primary) 35%,var(--dsw-alias-state-business-primary));-webkit-background-clip:text;background-clip:text;color:transparent;opacity:.94}",
+      ".dshdc-stateText{max-width:min(320px,80vw);text-align:center;font-size:12.5px;line-height:1.55;letter-spacing:.01em}",
       "@keyframes dshdc-spin{to{transform:rotate(360deg)}}",
       // 窄窗口（分屏、小窗 web / desktop）压缩胶囊，避免逼近页面顶栏两侧的控件。
       "@media (max-width:480px){.dshdc-switch{padding:2px}.dshdc-seg{--dshdc-seg-pad:9px;height:24px;font-size:11px}}",
       "@media (max-width:420px){.dshdc-switch{--dshdc-open-gap:1px}.dshdc-seg{--dshdc-seg-pad:7px;font-size:10px}}",
       // 降低动效偏好下取消过渡与动画；文档不可见时暂停脉动。
       "@media (prefers-reduced-motion: reduce){.dshdc-switch,.dshdc-seg,.dshdc-dot{transition:none}.dshdc-dot[data-state='running'],.dshdc-spinner,.dshdc-switch[data-streaming='true']::after{animation:none}}",
-      "[data-doc-hidden] .dshdc-dot,[data-doc-hidden] .dshdc-switch[data-streaming='true']::after{animation-play-state:paused}",
+      "[data-doc-hidden] .dshdc-dot,[data-doc-hidden].dshdc-switch[data-streaming='true']::after{animation-play-state:paused}",
+      "@media (prefers-reduced-motion: reduce){.dshdc-overlay{transition:none}}",
     ].join("\n");
 
     function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string): HTMLElementTagNameMap[K] {
@@ -192,13 +207,33 @@ window.__ModuleLoader__.load({
     let notify: (() => void) | null = null;
     /** 当前 effect 实例的模式切换动作（快捷键入口）。 */
     let toggleChat: (() => void) | null = null;
+    const MODE_STORAGE = "dshdc.mode";
+    const KEY_BRIDGE_SOURCE = "dsh-deepseek-chat";
+
+    function savedChatMode(): boolean {
+      try {
+        return localStorage.getItem(MODE_STORAGE) === "chat";
+      } catch {
+        return false;
+      }
+    }
+
+    function rememberMode(chat: boolean): void {
+      try {
+        if (chat) localStorage.setItem(MODE_STORAGE, "chat");
+        else localStorage.removeItem(MODE_STORAGE);
+      } catch {
+        // 存不了就只在本次会话生效
+      }
+    }
 
     /** 建好元素但不入文档——由 attach() 一次性挂进舞台。 */
     function ensurePersistent(url: string): Persistent {
       if (persistent !== null) return persistent;
       const wrap = el("div", "dshdc-frameWrap");
       const frame = el("iframe", "dshdc-frame");
-      frame.setAttribute("allow", "clipboard-read; clipboard-write");
+      frame.setAttribute("allow", "clipboard-read; clipboard-write; microphone; camera; autoplay; fullscreen; picture-in-picture");
+      frame.setAttribute("allowfullscreen", "");
       frame.setAttribute("title", "chat.deepseek.com");
       frame.src = url;
       frame.addEventListener("load", () => {
@@ -217,37 +252,96 @@ window.__ModuleLoader__.load({
 
     /**
      * 订阅 DSH 客户端活动状态，派生成上面三个布尔并回调。
-     * inject 或 uiSession 服务不可用、形状不符时静默保持无活动状态。
+     *
+     * uiSession.sessionStatus 是 uiSession 上的独立 Cordis 子服务：只注入
+     * uiSession 时读它会在 guard 下抛错。必须同时注入两者；老版本只看
+     * pendingInteractions，它只是 uiSession 的普通属性。
      */
     function watchActivity(ctx: ClientContext, onChange: () => void): void {
-      // 属性读取也放进 try：动态包形态下 guard 会把读未声明属性变成抛错。
       try {
         if (typeof ctx.inject !== "function") return;
+        let statusRows: ReadonlyMap<string, ActivityRow> | null = null;
+        let pendingRows: ReadonlyMap<string, PendingInteractionRow> | null = null;
+
+        const recompute = (): void => {
+          let running = false;
+          let approval = false;
+          let completed = false;
+          if (statusRows !== null) {
+            for (const row of statusRows.values()) {
+              if (row.running === true) running = true;
+              if (row.pendingInteraction?.kind === "approval") approval = true;
+              if (row.completionUnread === true) completed = true;
+            }
+          }
+          if (pendingRows !== null) {
+            for (const row of pendingRows.values()) {
+              const kind = row?.kind ?? row?.pendingInteraction?.kind;
+              if (kind === "approval") approval = true;
+            }
+          }
+          activityRunning = running;
+          activityApproval = approval;
+          activityCompleted = completed;
+          onChange();
+        };
+
+        /** 订阅一张状态表；effect 卸载时把对应槽位清空并重算。 */
+        const bindRows = <Row>(
+          deps: string[],
+          read: (scope: ClientScope) => ActivitySource<Row> | undefined,
+          write: (rows: ReadonlyMap<string, Row> | null) => void,
+        ): void => {
+          ctx.inject!(deps, (scope) => {
+            try {
+              const source = read(scope);
+              if (typeof source?.getSnapshot !== "function" || typeof source?.subscribe !== "function") return;
+              scope.effect(() => {
+                const readNow = (): void => {
+                  try {
+                    write(source.getSnapshot());
+                  } catch {
+                    write(null);
+                  }
+                  recompute();
+                };
+                readNow();
+                const stop = source.subscribe(readNow);
+                return () => {
+                  stop();
+                  write(null);
+                  recompute();
+                };
+              }, "deepseek-chat: dsh activity");
+            } catch {
+              // 服务实现异常时不显示活动状态
+            }
+          });
+        };
+
+        bindRows(["uiSession", "uiSession.sessionStatus"], (scope) => scope.uiSession?.sessionStatus, (rows) => {
+          statusRows = rows;
+        });
         ctx.inject(["uiSession"], (scope) => {
           try {
-            const source = scope.uiSession?.sessionStatus ?? scope.uiSession?.pendingInteractions;
+            const source = scope.uiSession?.pendingInteractions;
             if (typeof source?.getSnapshot !== "function" || typeof source?.subscribe !== "function") return;
-            const recompute = (): void => {
-              let running = false;
-              let approval = false;
-              let completed = false;
-              try {
-                for (const row of source.getSnapshot().values()) {
-                  if (row.running === true) running = true;
-                  if (row.pendingInteraction?.kind === "approval") approval = true;
-                  if (row.completionUnread === true) completed = true;
-                }
-              } catch {
-                return;
-              }
-              activityRunning = running;
-              activityApproval = approval;
-              activityCompleted = completed;
-              onChange();
-            };
             scope.effect(() => {
-              recompute();
-              return source.subscribe(recompute);
+              const readNow = (): void => {
+                try {
+                  pendingRows = source.getSnapshot();
+                } catch {
+                  pendingRows = null;
+                }
+                recompute();
+              };
+              readNow();
+              const stop = source.subscribe(readNow);
+              return () => {
+                stop();
+                pendingRows = null;
+                recompute();
+              };
             }, "deepseek-chat: dsh activity");
           } catch {
             // 服务实现异常时不显示活动状态
@@ -319,6 +413,7 @@ window.__ModuleLoader__.load({
         let active = false;
         let status: "idle" | "loading" | "ready" | "error" = "idle";
         let url = "";
+        let frameOrigin = "";
         let streaming = false;
 
         const style = document.createElement("style");
@@ -347,12 +442,15 @@ window.__ModuleLoader__.load({
 
         const stage = el("div", "dshdc-stage");
         const state = el("div", "dshdc-state");
+        const brand = el("div", "dshdc-brand");
+        brand.textContent = "DeepSeek";
+        brand.setAttribute("aria-hidden", "true");
         const spinner = el("div", "dshdc-spinner");
-        const stateText = el("div");
+        const stateText = el("div", "dshdc-stateText");
         const retryBtn = el("button", "dshdc-btn");
         retryBtn.type = "button";
         retryBtn.textContent = t("state.retry");
-        state.append(spinner, stateText, retryBtn);
+        state.append(brand, spinner, stateText, retryBtn);
         stage.append(state);
 
         overlay.append(stage);
@@ -432,7 +530,7 @@ window.__ModuleLoader__.load({
           retryBtn.hidden = status !== "error";
         };
 
-        /** 生成中状态来自 Host SSE；出错即关闭不重连，连接随 effect 关闭。 */
+        /** 生成中状态来自 Host SSE；连接出错交给 EventSource 自动重连，effect 卸载时关闭。 */
         let eventSource: EventSource | null = null;
         if (typeof EventSource !== "undefined") {
           try {
@@ -452,8 +550,7 @@ window.__ModuleLoader__.load({
             };
             es.onerror = (): void => {
               if (disposed) return;
-              es.close();
-              if (eventSource === es) eventSource = null;
+              // 保留连接：EventSource 会在网络恢复后自行重连；重新收到消息时状态恢复。
               streaming = false;
               render();
             };
@@ -482,6 +579,11 @@ window.__ModuleLoader__.load({
               if (disposed) return;
               if (typeof json.url !== "string" || json.url.length === 0) throw new Error("config missing url");
               url = json.url;
+              try {
+                frameOrigin = new URL(url).origin;
+              } catch {
+                frameOrigin = "";
+              }
               status = "ready";
               render();
               attach();
@@ -496,6 +598,7 @@ window.__ModuleLoader__.load({
         const enter = (): void => {
           if (active) return;
           active = true;
+          rememberMode(true);
           setInert(true);
           if (status === "ready") attach();
           else load();
@@ -505,6 +608,7 @@ window.__ModuleLoader__.load({
         const leave = (): void => {
           if (!active) return;
           active = false;
+          rememberMode(false);
           setInert(false);
           render();
         };
@@ -517,6 +621,19 @@ window.__ModuleLoader__.load({
         const onKeyDown = (event: KeyboardEvent): void => {
           // iframe 内的按键不会冒泡到这里，仅在焦点还在宿主页面时生效
           if (event.key === "Escape" && active) leave();
+        };
+
+        /** CHAT 页面里的键盘桥（Host 在 shell HTML 注入）。只接受代理 origin 的消息。 */
+        const onMessage = (event: MessageEvent): void => {
+          if (disposed || frameOrigin === "" || event.origin !== frameOrigin) return;
+          const data = event.data as { source?: unknown; type?: unknown } | null;
+          if (data === null || typeof data !== "object" || data.source !== KEY_BRIDGE_SOURCE) return;
+          if (data.type === "toggle") {
+            if (active) leave();
+            else enter();
+          } else if (data.type === "escape" && active) {
+            leave();
+          }
         };
 
         /** 文档不可见时暂停脉动；可见性切换挂在胶囊的 data-doc-hidden 上。 */
@@ -683,6 +800,7 @@ window.__ModuleLoader__.load({
         dot.addEventListener("click", leave);
         retryBtn.addEventListener("click", load);
         window.addEventListener("keydown", onKeyDown);
+        window.addEventListener("message", onMessage);
         document.addEventListener("visibilitychange", onVisibilityChange);
         switcher.addEventListener("pointerdown", onPointerDown);
         // 移动与松手挂在 window 上：拖动时指针会离开胶囊，经过嵌入页面或整个窗口。
@@ -695,6 +813,7 @@ window.__ModuleLoader__.load({
         restoreCapsule();
         notify = render;
         render();
+        if (savedChatMode()) enter();
 
         return () => {
           disposed = true;
@@ -707,6 +826,7 @@ window.__ModuleLoader__.load({
           dot.removeEventListener("click", leave);
           retryBtn.removeEventListener("click", load);
           window.removeEventListener("keydown", onKeyDown);
+          window.removeEventListener("message", onMessage);
           document.removeEventListener("visibilitychange", onVisibilityChange);
           switcher.removeEventListener("pointerdown", onPointerDown);
           window.removeEventListener("pointermove", onPointerMove);

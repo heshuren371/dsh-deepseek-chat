@@ -76,12 +76,16 @@ function mount({ configOk = true, url = PROXY_URL, activity = null, shortcuts = 
   const shortcutsRegistered = []
   const shortcutsDisposed = []
   const services = {}
+  const available = new Set()
   if (activity !== null && activity.service !== null) {
     const key = activity.service ?? 'sessionStatus'
     services.uiSession = { [key]: source }
+    available.add('uiSession')
+    if (key === 'sessionStatus') available.add('uiSession.sessionStatus')
   }
   if (shortcuts === 'invalid') {
     services.shortcuts = {}
+    available.add('shortcuts')
   } else if (shortcuts !== null) {
     services.shortcuts = {
       register: (command) => {
@@ -90,6 +94,7 @@ function mount({ configOk = true, url = PROXY_URL, activity = null, shortcuts = 
         return () => { shortcutsDisposed.push(command.id) }
       },
     }
+    available.add('shortcuts')
   }
   const ctx = {
     effect(fn) {
@@ -105,7 +110,7 @@ function mount({ configOk = true, url = PROXY_URL, activity = null, shortcuts = 
   if (activity !== null || shortcuts !== null) {
     ctx.inject = (deps, cb) => {
       injectDeps.push(deps)
-      if (!deps.every(dep => dep in services)) return
+      if (!deps.every(dep => available.has(dep))) return
       const scope = {
         effect(fn) {
           const disposer = fn()
@@ -113,7 +118,18 @@ function mount({ configOk = true, url = PROXY_URL, activity = null, shortcuts = 
           return disposer
         },
       }
-      Object.assign(scope, services)
+      if (deps.includes('uiSession')) {
+        // 与 DSH 的 Cordis 服务 guard 一样：只注入 uiSession 时读它的子服务会抛错。
+        scope.uiSession = new Proxy(services.uiSession, {
+          get(target, key) {
+            if (key === 'sessionStatus' && !deps.includes('uiSession.sessionStatus')) {
+              throw new Error('cannot get property "uiSession.sessionStatus" without inject')
+            }
+            return target[key]
+          },
+        })
+      }
+      if (deps.includes('shortcuts')) scope.shortcuts = services.shortcuts
       cb(scope)
     }
   }
@@ -281,7 +297,11 @@ test('DSH 运行中：胶囊里出现脉动状态点', () => {
   assert.equal(dot.getAttribute('aria-hidden'), 'false')
   assert.equal(dot.dataset.state, 'running')
   assert.equal(app.switcher().getAttribute('aria-label'), '视图切换 · DSH 运行中')
-  assert.deepEqual(app.injectDeps.map(deps => Array.from(deps)), [['uiSession'], ['shortcuts']], '活动只走可选子 fiber，模块导出的 inject 不变')
+  assert.deepEqual(
+    app.injectDeps.map(deps => Array.from(deps)),
+    [['uiSession', 'uiSession.sessionStatus'], ['uiSession'], ['shortcuts']],
+    'uiSession.sessionStatus 与父服务一起注入；老版本 pendingInteractions 走 uiSession',
+  )
 
   const css = [...app.doc.querySelectorAll('style')].map(node => node.textContent).join('\n')
   assert.match(css, /\.dshdc-dot[^{]*\{[^}]*width:0;height:6px;margin-right:0[^}]*opacity:0[^}]*transition:width 150ms ease,margin-right 150ms ease,opacity 150ms ease/)
@@ -351,6 +371,11 @@ test('降低动效偏好与页面隐藏：取消过渡、暂停脉动', () => {
     '降低动效时取消过渡与脉动/旋转',
   )
   assert.match(css, /\[data-doc-hidden\] \.dshdc-dot,[^{]*\{animation-play-state:paused\}/, '页面隐藏时暂停脉动与生成环')
+  assert.match(
+    css,
+    /\[data-doc-hidden\]\.dshdc-switch\[data-streaming='true'\]::after\{animation-play-state:paused\}/,
+    'data-doc-hidden 就挂在胶囊自身，生成环选择器不能写成后代',
+  )
 
   const switcher = app.switcher()
   const setHidden = (hidden) => Object.defineProperty(app.doc, 'hidden', { configurable: true, get: () => hidden })
@@ -462,16 +487,19 @@ test('SSE 生成中：胶囊 ring 与生成中文案', () => {
   assert.match(css, /\.dshdc-switch\[data-streaming='true'\]::after\{[^}]*border:1px solid var\(--dsw-alias-state-business-primary\)[^}]*animation:dshdc-breathe 2s/, '生成中显示 1px 呼吸环')
 })
 
-test('SSE 出错即关闭不重连；卸载关闭连接', () => {
+test('SSE 出错先清掉生成中状态，保留连接交给 EventSource 重连；卸载关闭连接', () => {
   const app = mount({ sse: true })
   const source = app.sources[0]
   app.emitStream({ streaming: true })
   assert.equal(app.switcher().getAttribute('data-streaming'), 'true')
 
   source.onerror()
-  assert.equal(source.closed, true)
+  assert.equal(source.closed, false, '不主动关连接，浏览器会在网络恢复后自动重连')
   assert.equal(app.sources.length, 1, '不重建连接')
   assert.equal(app.switcher().hasAttribute('data-streaming'), false)
+
+  app.emitStream({ streaming: true })
+  assert.equal(app.switcher().getAttribute('data-streaming'), 'true', '重连后的消息继续更新生成环')
 
   const second = mount({ sse: true })
   second.unmount()
@@ -613,6 +641,47 @@ test('Esc 退出 CHAT 模式', async () => {
   app.window.dispatchEvent(new app.window.KeyboardEvent('keydown', { key: 'Escape' }))
   assert.equal(app.idle(), true)
   assert.equal(app.segments()[1].getAttribute('aria-pressed'), 'false')
+})
+
+test('CHAT 模式跨刷新保留；切回对话清掉记忆', async () => {
+  const app = mount({ storage: { 'dshdc.mode': 'chat' } })
+  assert.equal(app.idle(), false, '带记忆启动时直接接管整个窗口')
+  assert.equal(app.segments()[1].getAttribute('aria-pressed'), 'true')
+  await flush()
+  assert.equal(app.frame().src, PROXY_URL)
+  app.frame().dispatchEvent(new app.window.Event('load'))
+  assert.equal(app.state().hidden, true)
+
+  app.segments()[0].click()
+  assert.equal(app.idle(), true)
+  assert.equal(app.window.localStorage.getItem('dshdc.mode'), null, '切回对话后不再自动恢复')
+
+  app.segments()[1].click()
+  assert.equal(app.window.localStorage.getItem('dshdc.mode'), 'chat')
+})
+
+test('iframe 键盘桥：接受代理 origin 的 toggle/escape，忽略外来消息', async () => {
+  const app = mount()
+  app.segments()[1].click()
+  await flush()
+  const send = (origin, source, type) => app.window.dispatchEvent(new app.window.MessageEvent('message', {
+    origin,
+    data: { source, type },
+  }))
+
+  send('https://evil.example', 'dsh-deepseek-chat', 'escape')
+  assert.equal(app.idle(), false, '外来 origin 不算')
+  send('http://127.0.0.1:3377', 'other-plugin', 'escape')
+  assert.equal(app.idle(), false, '来源标记不对不算')
+  send('http://127.0.0.1:3377', 'dsh-deepseek-chat', 'escape')
+  assert.equal(app.idle(), true, 'Escape 从 iframe 里退出 CHAT')
+
+  send('http://127.0.0.1:3377', 'dsh-deepseek-chat', 'toggle')
+  assert.equal(app.idle(), false, '快捷键从 iframe 里也能切进 CHAT')
+  send('http://127.0.0.1:3377', 'dsh-deepseek-chat', 'toggle')
+  assert.equal(app.idle(), true)
+  send('http://127.0.0.1:3377', 'dsh-deepseek-chat', 'unknown')
+  assert.equal(app.idle(), true)
 })
 
 test('卸载：自有节点全部清干净', async () => {

@@ -79,8 +79,8 @@ function invokeRoute(handler, reqLike) {
   })
 }
 
-/** 起上游替身 + 插件，返回代理 origin 与关闭钩子。 */
-async function start(upstreamHandler) {
+/** 起上游替身（及可选的静态资源替身）+ 插件，返回代理 origin 与关闭钩子。 */
+async function start(upstreamHandler, { staticHandler = null } = {}) {
   let hits = 0
   const upstream = http.createServer((req, res) => {
     hits += 1
@@ -89,9 +89,20 @@ async function start(upstreamHandler) {
   await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
   const upstreamPort = upstream.address().port
   const targetOrigin = `http://127.0.0.1:${upstreamPort}`
+  let staticOrigin = ''
+  let staticHits = 0
+  let staticServer = null
+  if (staticHandler !== null) {
+    staticServer = http.createServer((req, res) => {
+      staticHits += 1
+      staticHandler(req, res)
+    })
+    await new Promise((resolve) => staticServer.listen(0, '127.0.0.1', resolve))
+    staticOrigin = `http://127.0.0.1:${staticServer.address().port}`
+  }
 
   const ctx = makeContext()
-  await apply(ctx, { port: 0, target: targetOrigin })
+  await apply(ctx, { port: 0, target: targetOrigin, ...(staticOrigin === '' ? {} : { staticTarget: staticOrigin }) })
 
   const route = ctx.routes.find((entry) => entry.path === '/dsh-deepseek-chat')
   const config = await invokeRoute(route.handler, { method: 'GET', url: '/dsh-deepseek-chat/config', headers: {} })
@@ -105,14 +116,20 @@ async function start(upstreamHandler) {
   return {
     origin,
     targetOrigin,
+    staticOrigin,
     webOrigin,
     hits: () => hits,
+    staticHits: () => staticHits,
     async close() {
       for (const dispose of ctx.disposers.splice(0).reverse()) await dispose()
       web.closeAllConnections()
       await new Promise((resolve) => web.close(resolve))
       upstream.closeAllConnections()
       await new Promise((resolve) => upstream.close(resolve))
+      if (staticServer !== null) {
+        staticServer.closeAllConnections()
+        await new Promise((resolve) => staticServer.close(resolve))
+      }
     },
   }
 }
@@ -284,6 +301,112 @@ test('shell HTML 去掉 crossorigin / integrity，content-length 重算', async 
     assert.match(r.body, /<script src="\/a\.js"><\/script><\/html>$/)
     assert.match(r.body, /^<script>\(function\(\)\{if\(location\.protocol!=="http:"\)return/, '垫片在最前面注入')
     assert.equal(Number(r.headers['content-length']), Buffer.byteLength(r.body))
+  } finally {
+    await s.close()
+  }
+})
+
+test('shell HTML 与 CDN 文本里的静态资源引用都改成同源代理路径', async () => {
+  let staticOrigin = ''
+  const seenStaticHosts = []
+  const s = await start((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end(`<html><head><link rel="stylesheet" href="${staticOrigin}/chat/static/app.css"></head>`
+      + `<body><script src="//${new URL(staticOrigin).host}/chat/static/app.js"></script></body></html>`)
+  }, {
+    staticHandler: (req, res) => {
+      seenStaticHosts.push(req.headers.host)
+      if (req.url === '/chat/static/app.css') {
+        res.writeHead(200, { 'content-type': 'text/css' })
+        res.end(`@font-face{src:url(//${new URL(staticOrigin).host}/chat/static/f.woff2)}`)
+        return
+      }
+      if (req.url === '/chat/static/app.js') {
+        res.writeHead(200, { 'content-type': 'text/javascript' })
+        res.end(`var p="https://${new URL(staticOrigin).host}/chat/";`)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    },
+  })
+  staticOrigin = s.staticOrigin
+  try {
+    const page = await request(s.origin + '/', { accept: 'text/html' })
+    assert.equal(page.status, 200)
+    assert.ok(page.body.includes(`${s.origin}/__dshdc_cdn/chat/static/app.css`), '绝对 URL 指向本地 CDN 路径')
+    assert.ok(page.body.includes(`src="${s.origin}/__dshdc_cdn/chat/static/app.js"`), '协议相对 URL 也指向本地 CDN 路径')
+    assert.equal(page.body.includes(new URL(s.staticOrigin).host), false, '原始 CDN host 不再出现')
+
+    const css = await request(s.origin + '/__dshdc_cdn/chat/static/app.css')
+    assert.equal(css.status, 200)
+    assert.equal(css.body, `@font-face{src:url(${s.origin}/__dshdc_cdn/chat/static/f.woff2)}`, 'CSS 里的字体 URL 同源化')
+    assert.equal(Number(css.headers['content-length']), Buffer.byteLength(css.body), '改写后重算 content-length')
+
+    const js = await request(s.origin + '/__dshdc_cdn/chat/static/app.js')
+    assert.equal(js.body, `var p="${s.origin}/__dshdc_cdn/chat/";`, 'JS 的 publicPath 同源化')
+    assert.equal(s.staticHits(), 2, '两个静态文本请求都交给了静态资源上游')
+    assert.deepEqual(seenStaticHosts, [new URL(s.staticOrigin).host, new URL(s.staticOrigin).host], '静态请求的 Host 是静态资源 origin')
+  } finally {
+    await s.close()
+  }
+})
+
+test('转发只保留 DeepSeek cookie；静态资源请求不带 cookie', async () => {
+  let mainCookie
+  let staticCookie = 'unset'
+  const s = await start((req, res) => {
+    mainCookie = req.headers.cookie
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+  }, {
+    staticHandler: (req, res) => {
+      staticCookie = req.headers.cookie
+      res.writeHead(200, { 'content-type': 'text/javascript' })
+      res.end('ok')
+    },
+  })
+  try {
+    await request(s.origin + '/api/v0/users', {
+      cookie: 'dsh-auth-AAAA=secret; ds_session_id=abc; theme=dark',
+    })
+    assert.equal(mainCookie, 'ds_session_id=abc; theme=dark', 'DSH 会话 cookie 不随请求转发给 chat.deepseek.com')
+    await request(s.origin + '/__dshdc_cdn/chat/x.js', {
+      cookie: 'dsh-auth-AAAA=secret; ds_session_id=abc',
+    })
+    assert.equal(staticCookie, undefined, '静态资源请求不需要 cookie')
+    assert.equal(s.staticHits(), 1)
+  } finally {
+    await s.close()
+  }
+})
+
+test('拒绝 //host、绝对形式与越出静态 origin 的请求目标', async () => {
+  const s = await start((_req, res) => {
+    res.writeHead(200)
+    res.end('ok')
+  })
+  try {
+    const protocolRelative = await request(s.origin + '//example.com/x')
+    assert.equal(protocolRelative.status, 400)
+    const escapedCdn = await request(s.origin + '/__dshdc_cdn//example.com/x')
+    assert.equal(escapedCdn.status, 400)
+    const absolute = await new Promise((resolve, reject) => {
+      const url = new URL(s.origin)
+      const req = http.request({
+        hostname: url.hostname,
+        port: url.port,
+        path: 'http://example.com/x',
+        method: 'GET',
+      }, (res) => {
+        res.resume()
+        res.on('end', () => resolve(res.statusCode))
+      })
+      req.on('error', reject)
+      req.end()
+    })
+    assert.equal(absolute, 400)
+    assert.equal(s.hits(), 0, '非法请求目标不会转发到上游')
   } finally {
     await s.close()
   }
@@ -508,6 +631,7 @@ test('WebSocket 升级转发到上游：改写 Host/Origin，双向透传', asyn
     'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==',
     'Sec-WebSocket-Version: 13',
     `Origin: ${origin.origin}`,
+    'Cookie: dsh-auth-AAAA=secret; ds_session_id=abc',
     '',
     '',
   ].join('\r\n'))
@@ -519,6 +643,7 @@ test('WebSocket 升级转发到上游：改写 Host/Origin，双向透传', asyn
   assert.equal(seen[0].origin, `http://127.0.0.1:${upstreamPort}`, 'Origin 改写成上游')
   assert.equal(seen[0]['sec-websocket-key'], 'dGhlIHNhbXBsZSBub25jZQ==')
   assert.equal(seen[0].upgrade, 'websocket')
+  assert.equal(seen[0].cookie, 'ds_session_id=abc', '升级请求同样不带 DSH 会话 cookie')
 
   chunks.length = 0
   socket.write('ping')
@@ -544,6 +669,9 @@ test('shell HTML 在 head 最前面注入 WebSocket 协议垫片', async () => {
     assert.ok(shim > 0, '注入了垫片')
     assert.ok(shim < title, '垫片必须先于应用脚本执行')
     assert.match(r.body, /wss:\/\/"\+location\.host/, '同源 wss 改写成 ws')
+    assert.match(r.body, /window\.parent\.postMessage/, '注入 iframe 键盘桥')
+    assert.match(r.body, /event\.code==="KeyJ"/, '桥接 Cmd/Ctrl+Alt+J')
+    assert.ok(r.body.indexOf('window.parent.postMessage') < title, '键盘桥也先于应用脚本执行')
     assert.equal(r.headers['content-length'], String(Buffer.byteLength(r.body)))
   } finally {
     await s.close()
